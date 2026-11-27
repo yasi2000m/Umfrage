@@ -1,92 +1,139 @@
 from __future__ import annotations
 
 import os
-import sqlite3
-from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
-from typing import Iterator
+
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    UniqueConstraint,
+    create_engine,
+    delete,
+    event,
+    false,
+    func,
+    inspect,
+    insert,
+    select,
+    text,
+    true,
+    update,
+)
+from sqlalchemy.engine import Connection, Engine
 
 
 BASE_DIR = Path(__file__).resolve().parent
 DATABASE_PATH = Path(os.getenv("SURVEY_DB_PATH", BASE_DIR / "data" / "surveys.db"))
+metadata = MetaData()
+
+surveys_table = Table(
+    "surveys", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("title", Text, nullable=False),
+    Column("created_at", DateTime, nullable=False, server_default=func.current_timestamp()),
+    Column("active", Boolean, nullable=False, server_default=true()),
+)
+questions_table = Table(
+    "questions", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("survey_id", Integer, ForeignKey("surveys.id", ondelete="CASCADE"), nullable=False),
+    Column("question_text", Text, nullable=False),
+    Column("question_type", String(20), nullable=False),
+    Column("free_text", Boolean, nullable=False, server_default=false()),
+    Column("position", Integer, nullable=False),
+)
+options_table = Table(
+    "options", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("question_id", Integer, ForeignKey("questions.id", ondelete="CASCADE"), nullable=False),
+    Column("label", Text, nullable=False),
+    Column("position", Integer, nullable=False),
+)
+submissions_table = Table(
+    "submissions", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("survey_id", Integer, ForeignKey("surveys.id", ondelete="CASCADE"), nullable=False),
+    Column("submitted_at", DateTime, nullable=False, server_default=func.current_timestamp()),
+)
+answers_table = Table(
+    "answers", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("submission_id", Integer, ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False),
+    Column("question_id", Integer, ForeignKey("questions.id", ondelete="CASCADE"), nullable=False),
+    Column("option_id", Integer, ForeignKey("options.id", ondelete="CASCADE"), nullable=False),
+    UniqueConstraint("submission_id", "question_id", "option_id"),
+)
+text_answers_table = Table(
+    "text_answers", metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("submission_id", Integer, ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False),
+    Column("question_id", Integer, ForeignKey("questions.id", ondelete="CASCADE"), nullable=False),
+    Column("answer_text", Text, nullable=False),
+    UniqueConstraint("submission_id", "question_id"),
+)
 
 
-@contextmanager
-def connection() -> Iterator[sqlite3.Connection]:
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DATABASE_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 30000")
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+def _configured_database_url() -> str:
+    configured = os.getenv("DATABASE_URL", "").strip()
+    if not configured:
+        try:
+            import streamlit as st
+
+            configured = str(st.secrets.get("DATABASE_URL", "")).strip()
+        except Exception:
+            configured = ""
+    if not configured:
+        DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        return f"sqlite:///{DATABASE_PATH.as_posix()}"
+    if configured.startswith("postgres://"):
+        return configured.replace("postgres://", "postgresql+psycopg://", 1)
+    if configured.startswith("postgresql://"):
+        return configured.replace("postgresql://", "postgresql+psycopg://", 1)
+    return configured
+
+
+@lru_cache(maxsize=1)
+def get_engine() -> Engine:
+    url = _configured_database_url()
+    connect_args = {"timeout": 30} if url.startswith("sqlite") else {}
+    engine = create_engine(url, pool_pre_ping=True, connect_args=connect_args)
+    if engine.dialect.name == "sqlite":
+        @event.listens_for(engine, "connect")
+        def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys = ON")
+            cursor.execute("PRAGMA busy_timeout = 30000")
+            cursor.close()
+    return engine
+
+
+def storage_backend() -> str:
+    return get_engine().dialect.name
+
+
+def uses_persistent_cloud_storage() -> bool:
+    return storage_backend() != "sqlite"
 
 
 def init_database() -> None:
-    with connection() as conn:
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS surveys (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                active INTEGER NOT NULL DEFAULT 1
-            );
-            CREATE TABLE IF NOT EXISTS questions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                survey_id INTEGER NOT NULL,
-                question_text TEXT NOT NULL,
-                question_type TEXT NOT NULL CHECK(question_type IN ('single', 'multiple')),
-                free_text INTEGER NOT NULL DEFAULT 0,
-                position INTEGER NOT NULL,
-                FOREIGN KEY (survey_id) REFERENCES surveys(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS options (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                question_id INTEGER NOT NULL,
-                label TEXT NOT NULL,
-                position INTEGER NOT NULL,
-                FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS submissions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                survey_id INTEGER NOT NULL,
-                submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (survey_id) REFERENCES surveys(id) ON DELETE CASCADE
-            );
-            CREATE TABLE IF NOT EXISTS answers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                submission_id INTEGER NOT NULL,
-                question_id INTEGER NOT NULL,
-                option_id INTEGER NOT NULL,
-                FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE,
-                FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
-                FOREIGN KEY (option_id) REFERENCES options(id) ON DELETE CASCADE,
-                UNIQUE(submission_id, question_id, option_id)
-            );
-            CREATE TABLE IF NOT EXISTS text_answers (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                submission_id INTEGER NOT NULL,
-                question_id INTEGER NOT NULL,
-                answer_text TEXT NOT NULL,
-                FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE,
-                FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
-                UNIQUE(submission_id, question_id)
-            );
-            """
-        )
-        columns = {row["name"] for row in conn.execute("PRAGMA table_info(questions)")}
-        if "free_text" not in columns:
-            conn.execute(
-                "ALTER TABLE questions ADD COLUMN free_text INTEGER NOT NULL DEFAULT 0"
-            )
+    engine = get_engine()
+    metadata.create_all(engine)
+    column_names = {column["name"] for column in inspect(engine).get_columns("questions")}
+    if "free_text" not in column_names:
+        default_value = "0" if engine.dialect.name == "sqlite" else "FALSE"
+        with engine.begin() as conn:
+            conn.execute(text(
+                "ALTER TABLE questions ADD COLUMN free_text BOOLEAN "
+                f"NOT NULL DEFAULT {default_value}"
+            ))
 
 
 def _validate_survey_data(title: str, questions: list[dict]) -> tuple[str, list[dict]]:
@@ -95,157 +142,144 @@ def _validate_survey_data(title: str, questions: list[dict]) -> tuple[str, list[
         raise ValueError("Bitte einen Titel für die Umfrage eingeben.")
     if not questions:
         raise ValueError("Bitte mindestens eine Frage erstellen.")
-
     clean_questions = []
     for index, question in enumerate(questions):
-        text = str(question.get("text", "")).strip()
+        question_text = str(question.get("text", "")).strip()
         question_type = question.get("type", "single")
-        if not text:
+        if not question_text:
             raise ValueError(f"Frage {index + 1} hat keinen Fragetext.")
         if question_type not in {"single", "multiple", "text"}:
             raise ValueError("Ungültiger Fragetyp.")
-
-        options = []
+        answer_options = []
         if question_type != "text":
-            options = [
-                str(value).strip()
-                for value in question.get("options", [])
-                if str(value).strip()
+            answer_options = [
+                str(value).strip() for value in question.get("options", []) if str(value).strip()
             ]
-            if len(options) < 2:
+            if len(answer_options) < 2:
                 raise ValueError(f"Frage {index + 1} benötigt mindestens zwei Optionen.")
-            if len({value.casefold() for value in options}) != len(options):
+            if len({value.casefold() for value in answer_options}) != len(answer_options):
                 raise ValueError(f"Frage {index + 1} enthält doppelte Optionen.")
-        clean_questions.append({"text": text, "type": question_type, "options": options})
+        clean_questions.append({"text": question_text, "type": question_type, "options": answer_options})
     return clean_title, clean_questions
 
 
-def _insert_questions(conn: sqlite3.Connection, survey_id: int, questions: list[dict]) -> None:
+def _insert_questions(conn: Connection, survey_id: int, questions: list[dict]) -> None:
     for position, question in enumerate(questions):
         is_text = question["type"] == "text"
-        stored_type = "single" if is_text else question["type"]
-        cursor = conn.execute(
-            """INSERT INTO questions
-               (survey_id, question_text, question_type, free_text, position)
-               VALUES (?, ?, ?, ?, ?)""",
-            (survey_id, question["text"], stored_type, int(is_text), position),
-        )
-        question_id = int(cursor.lastrowid)
+        result = conn.execute(insert(questions_table).values(
+            survey_id=survey_id,
+            question_text=question["text"],
+            question_type="single" if is_text else question["type"],
+            free_text=is_text,
+            position=position,
+        ))
+        question_id = int(result.inserted_primary_key[0])
         if not is_text:
-            conn.executemany(
-                "INSERT INTO options (question_id, label, position) VALUES (?, ?, ?)",
-                [
-                    (question_id, label, option_position)
-                    for option_position, label in enumerate(question["options"])
-                ],
-            )
+            conn.execute(insert(options_table), [
+                {"question_id": question_id, "label": label, "position": option_position}
+                for option_position, label in enumerate(question["options"])
+            ])
 
 
 def create_survey(title: str, questions: list[dict]) -> int:
     clean_title, clean_questions = _validate_survey_data(title, questions)
-    with connection() as conn:
-        cursor = conn.execute("INSERT INTO surveys (title) VALUES (?)", (clean_title,))
-        survey_id = int(cursor.lastrowid)
+    with get_engine().begin() as conn:
+        result = conn.execute(insert(surveys_table).values(title=clean_title, active=True))
+        survey_id = int(result.inserted_primary_key[0])
         _insert_questions(conn, survey_id, clean_questions)
     return survey_id
 
 
 def update_survey(
-    survey_id: int,
-    title: str,
-    questions: list[dict],
-    allow_response_reset: bool = False,
+    survey_id: int, title: str, questions: list[dict], allow_response_reset: bool = False
 ) -> None:
     clean_title, clean_questions = _validate_survey_data(title, questions)
-    with connection() as conn:
-        if not conn.execute("SELECT id FROM surveys WHERE id = ?", (survey_id,)).fetchone():
+    with get_engine().begin() as conn:
+        if not conn.execute(select(surveys_table.c.id).where(surveys_table.c.id == survey_id)).first():
             raise ValueError("Umfrage nicht gefunden.")
-
         rows = conn.execute(
-            """SELECT id, question_text, question_type, free_text FROM questions
-               WHERE survey_id = ? ORDER BY position, id""",
-            (survey_id,),
-        ).fetchall()
+            select(
+                questions_table.c.id,
+                questions_table.c.question_text,
+                questions_table.c.question_type,
+                questions_table.c.free_text,
+            ).where(questions_table.c.survey_id == survey_id)
+            .order_by(questions_table.c.position, questions_table.c.id)
+        ).mappings()
         existing_questions = []
         for row in rows:
-            options = conn.execute(
-                "SELECT label FROM options WHERE question_id = ? ORDER BY position, id",
-                (row["id"],),
-            ).fetchall()
-            existing_questions.append(
-                {
-                    "text": row["question_text"],
-                    "type": "text" if row["free_text"] else row["question_type"],
-                    "options": [option["label"] for option in options],
-                }
-            )
-
-        conn.execute("UPDATE surveys SET title = ? WHERE id = ?", (clean_title, survey_id))
+            option_rows = conn.execute(
+                select(options_table.c.label)
+                .where(options_table.c.question_id == row["id"])
+                .order_by(options_table.c.position, options_table.c.id)
+            ).scalars()
+            existing_questions.append({
+                "text": row["question_text"],
+                "type": "text" if row["free_text"] else row["question_type"],
+                "options": list(option_rows),
+            })
+        conn.execute(update(surveys_table).where(surveys_table.c.id == survey_id).values(title=clean_title))
         if existing_questions == clean_questions:
             return
-
         count = conn.execute(
-            "SELECT COUNT(*) FROM submissions WHERE survey_id = ?", (survey_id,)
-        ).fetchone()[0]
+            select(func.count()).select_from(submissions_table)
+            .where(submissions_table.c.survey_id == survey_id)
+        ).scalar_one()
         if count and not allow_response_reset:
             raise ValueError("Bitte das Zurücksetzen der vorhandenen Antworten bestätigen.")
-        conn.execute("DELETE FROM submissions WHERE survey_id = ?", (survey_id,))
-        conn.execute("DELETE FROM questions WHERE survey_id = ?", (survey_id,))
+        conn.execute(delete(submissions_table).where(submissions_table.c.survey_id == survey_id))
+        conn.execute(delete(questions_table).where(questions_table.c.survey_id == survey_id))
         _insert_questions(conn, survey_id, clean_questions)
 
 
 def delete_survey(survey_id: int) -> None:
-    with connection() as conn:
-        cursor = conn.execute("DELETE FROM surveys WHERE id = ?", (survey_id,))
-        if cursor.rowcount == 0:
+    with get_engine().begin() as conn:
+        result = conn.execute(delete(surveys_table).where(surveys_table.c.id == survey_id))
+        if result.rowcount == 0:
             raise ValueError("Umfrage nicht gefunden.")
 
 
 def list_surveys(active_only: bool = False) -> list[dict]:
-    condition = "WHERE active = 1" if active_only else ""
-    with connection() as conn:
-        survey_rows = conn.execute(
-            f"SELECT id, title, created_at, active FROM surveys {condition} ORDER BY id DESC"
-        ).fetchall()
-        surveys = []
+    with get_engine().connect() as conn:
+        statement = select(surveys_table)
+        if active_only:
+            statement = statement.where(surveys_table.c.active.is_(True))
+        survey_rows = conn.execute(statement.order_by(surveys_table.c.id.desc())).mappings()
+        survey_list = []
         for survey_row in survey_rows:
             survey = dict(survey_row)
             question_rows = conn.execute(
-                """SELECT id, question_text, question_type, free_text, position
-                   FROM questions WHERE survey_id = ? ORDER BY position, id""",
-                (survey["id"],),
-            ).fetchall()
-            questions = []
+                select(questions_table).where(questions_table.c.survey_id == survey["id"])
+                .order_by(questions_table.c.position, questions_table.c.id)
+            ).mappings()
+            question_list = []
             for question_row in question_rows:
                 question = dict(question_row)
-                question["question_type"] = (
-                    "text" if question.pop("free_text") else question["question_type"]
-                )
+                question["question_type"] = "text" if question.pop("free_text") else question["question_type"]
                 option_rows = conn.execute(
-                    "SELECT id, label, position FROM options WHERE question_id = ? ORDER BY position, id",
-                    (question["id"],),
-                ).fetchall()
+                    select(options_table).where(options_table.c.question_id == question["id"])
+                    .order_by(options_table.c.position, options_table.c.id)
+                ).mappings()
                 question["options"] = [dict(row) for row in option_rows]
-                questions.append(question)
-            survey["questions"] = questions
-            surveys.append(survey)
-        return surveys
+                question_list.append(question)
+            survey["questions"] = question_list
+            survey_list.append(survey)
+        return survey_list
 
 
 def submit_survey(survey_id: int, answers: dict[int, list[int] | str]) -> int:
-    with connection() as conn:
-        if not conn.execute(
-            "SELECT id FROM surveys WHERE id = ? AND active = 1", (survey_id,)
-        ).fetchone():
+    with get_engine().begin() as conn:
+        survey = conn.execute(select(surveys_table.c.id).where(
+            surveys_table.c.id == survey_id, surveys_table.c.active.is_(True)
+        )).first()
+        if not survey:
             raise ValueError("Diese Umfrage ist nicht mehr aktiv.")
-
-        questions = conn.execute(
-            "SELECT id, question_type, free_text FROM questions WHERE survey_id = ?",
-            (survey_id,),
-        ).fetchall()
+        question_rows = conn.execute(select(
+            questions_table.c.id, questions_table.c.question_type, questions_table.c.free_text
+        ).where(questions_table.c.survey_id == survey_id)).mappings()
         choice_answers: dict[int, list[int]] = {}
         written_answers: dict[int, str] = {}
-        for question in questions:
+        for question in question_rows:
             question_id = int(question["id"])
             if question["free_text"]:
                 written = str(answers.get(question_id, "")).strip()
@@ -253,86 +287,89 @@ def submit_survey(survey_id: int, answers: dict[int, list[int] | str]) -> int:
                     raise ValueError("Bitte jede Frage beantworten.")
                 written_answers[question_id] = written
                 continue
-
             raw_values = answers.get(question_id, [])
             selected = list(dict.fromkeys(int(value) for value in raw_values))
             if not selected:
                 raise ValueError("Bitte jede Frage beantworten.")
             if question["question_type"] == "single" and len(selected) != 1:
                 raise ValueError("Bei einer Einfachauswahl ist nur eine Antwort erlaubt.")
-            placeholders = ",".join("?" for _ in selected)
             valid_count = conn.execute(
-                f"SELECT COUNT(*) FROM options WHERE question_id = ? AND id IN ({placeholders})",
-                (question_id, *selected),
-            ).fetchone()[0]
+                select(func.count()).select_from(options_table).where(
+                    options_table.c.question_id == question_id,
+                    options_table.c.id.in_(selected),
+                )
+            ).scalar_one()
             if valid_count != len(selected):
                 raise ValueError("Eine ausgewählte Option ist ungültig.")
             choice_answers[question_id] = selected
-
-        cursor = conn.execute("INSERT INTO submissions (survey_id) VALUES (?)", (survey_id,))
-        submission_id = int(cursor.lastrowid)
+        result = conn.execute(insert(submissions_table).values(survey_id=survey_id))
+        submission_id = int(result.inserted_primary_key[0])
         for question_id, option_ids in choice_answers.items():
-            conn.executemany(
-                "INSERT INTO answers (submission_id, question_id, option_id) VALUES (?, ?, ?)",
-                [(submission_id, question_id, option_id) for option_id in option_ids],
-            )
-        conn.executemany(
-            "INSERT INTO text_answers (submission_id, question_id, answer_text) VALUES (?, ?, ?)",
-            [
-                (submission_id, question_id, answer_text)
+            conn.execute(insert(answers_table), [
+                {"submission_id": submission_id, "question_id": question_id, "option_id": option_id}
+                for option_id in option_ids
+            ])
+        if written_answers:
+            conn.execute(insert(text_answers_table), [
+                {"submission_id": submission_id, "question_id": question_id, "answer_text": answer_text}
                 for question_id, answer_text in written_answers.items()
-            ],
-        )
+            ])
         return submission_id
 
 
 def survey_results(survey_id: int) -> dict:
-    with connection() as conn:
+    with get_engine().connect() as conn:
         survey_row = conn.execute(
-            "SELECT id, title, created_at, active FROM surveys WHERE id = ?", (survey_id,)
-        ).fetchone()
+            select(surveys_table).where(surveys_table.c.id == survey_id)
+        ).mappings().first()
         if not survey_row:
             raise ValueError("Umfrage nicht gefunden.")
         response_count = conn.execute(
-            "SELECT COUNT(*) FROM submissions WHERE survey_id = ?", (survey_id,)
-        ).fetchone()[0]
+            select(func.count()).select_from(submissions_table)
+            .where(submissions_table.c.survey_id == survey_id)
+        ).scalar_one()
         question_rows = conn.execute(
-            """SELECT id, question_text, question_type, free_text, position FROM questions
-               WHERE survey_id = ? ORDER BY position, id""",
-            (survey_id,),
-        ).fetchall()
-        questions = []
+            select(questions_table).where(questions_table.c.survey_id == survey_id)
+            .order_by(questions_table.c.position, questions_table.c.id)
+        ).mappings()
+        question_list = []
         for question_row in question_rows:
             question = dict(question_row)
             is_text = bool(question.pop("free_text"))
             question["question_type"] = "text" if is_text else question["question_type"]
             if is_text:
                 rows = conn.execute(
-                    """SELECT ta.answer_text, s.submitted_at
-                       FROM text_answers ta
-                       JOIN submissions s ON s.id = ta.submission_id
-                       WHERE ta.question_id = ? ORDER BY s.submitted_at DESC, ta.id DESC""",
-                    (question["id"],),
-                ).fetchall()
+                    select(text_answers_table.c.answer_text, submissions_table.c.submitted_at)
+                    .select_from(text_answers_table.join(
+                        submissions_table,
+                        submissions_table.c.id == text_answers_table.c.submission_id,
+                    ))
+                    .where(text_answers_table.c.question_id == question["id"])
+                    .order_by(submissions_table.c.submitted_at.desc(), text_answers_table.c.id.desc())
+                ).mappings()
                 question["results"] = []
                 question["text_answers"] = [dict(row) for row in rows]
             else:
                 rows = conn.execute(
-                    """SELECT o.id, o.label, COUNT(a.id) AS votes FROM options o
-                       LEFT JOIN answers a ON a.option_id = o.id
-                       WHERE o.question_id = ? GROUP BY o.id, o.label, o.position
-                       ORDER BY o.position, o.id""",
-                    (question["id"],),
-                ).fetchall()
+                    select(
+                        options_table.c.id,
+                        options_table.c.label,
+                        func.count(answers_table.c.id).label("votes"),
+                    ).select_from(options_table.outerjoin(
+                        answers_table, answers_table.c.option_id == options_table.c.id
+                    )).where(options_table.c.question_id == question["id"])
+                    .group_by(options_table.c.id, options_table.c.label, options_table.c.position)
+                    .order_by(options_table.c.position, options_table.c.id)
+                ).mappings()
                 question["results"] = [dict(row) for row in rows]
                 question["text_answers"] = []
-            questions.append(question)
+            question_list.append(question)
         result = dict(survey_row)
         result["response_count"] = int(response_count)
-        result["questions"] = questions
+        result["questions"] = question_list
         return result
 
 
 def set_survey_active(survey_id: int, active: bool) -> None:
-    with connection() as conn:
-        conn.execute("UPDATE surveys SET active = ? WHERE id = ?", (int(active), survey_id))
+    with get_engine().begin() as conn:
+        conn.execute(update(surveys_table).where(surveys_table.c.id == survey_id).values(active=active))

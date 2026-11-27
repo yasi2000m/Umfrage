@@ -11,8 +11,10 @@ from database import (
     delete_survey,
     list_surveys,
     set_survey_active,
+    storage_backend,
     survey_results,
     update_survey,
+    uses_persistent_cloud_storage,
 )
 
 
@@ -440,6 +442,14 @@ def render_admin_view() -> None:
         st.rerun()
     if notice := st.session_state.pop("admin_notice", None):
         st.success(notice)
+    if uses_persistent_cloud_storage():
+        st.success(f"☁️ Dauerhafte Datenbank ist aktiv ({storage_backend()}).")
+    else:
+        st.warning(
+            "💾 Lokale SQLite-Speicherung ist aktiv. Lokal bleiben die Daten erhalten; auf "
+            "Streamlit Community Cloud können sie bei einem Neustart verschwinden. Für dauerhafte "
+            "Cloud-Speicherung muss DATABASE_URL in den App-Secrets gesetzt werden."
+        )
     manage_tab, create_tab, results_tab = st.tabs(
         ["🗂️ Umfragen verwalten", "✍️ Neue Umfrage", "📊 Auswertungen"]
     )
